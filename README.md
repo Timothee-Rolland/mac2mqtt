@@ -125,7 +125,7 @@ Only `mqtt_ip` and `mqtt_port` are required. See `mac2mqtt.yaml` for all options
 ## Home Assistant
 
 With `discovery: true` (the default) the Mac appears automatically as a device in Home Assistant
-(Settings → Devices → MQTT) with a volume slider, a mute switch, a battery sensor (if the Mac has a battery)
+(Settings → Devices → MQTT) with a volume slider, a mute switch, battery, charging and power adapter sensors (if the Mac has a battery)
 and Sleep / Display sleep / Shut down buttons. Entities become unavailable when `mac2mqtt` is disconnected.
 
 The manual configuration below still works if you prefer to turn discovery off.
@@ -265,6 +265,11 @@ The volume is read every 2 seconds (`volume_interval`) and published when it cha
 
 There can be `true` of `false` in this topic. `true` means that the computer volume is muted (no sound),
 `false` means that it is not multed.
+
+#### PREFIX + `/status/charging` and PREFIX + `/status/ac_power`
+
+`true` or `false`: whether the battery is charging, and whether a power adapter is connected.
+Updated with the battery. Not published on Macs without a battery.
 
 #### PREFIX + `/status/battery`
 

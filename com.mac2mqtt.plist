@@ -19,7 +19,7 @@
         <key>KeepAlive</key>
         <true/>
         <key>ProcessType</key>
-        <string>Background</string>
+        <string>Interactive</string>
         <key>StandardOutPath</key>
         <string>/Users/USERNAME/mac2mqtt/mac2mqtt.log</string>
         <key>StandardErrorPath</key>

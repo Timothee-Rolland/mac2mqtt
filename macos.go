@@ -49,49 +49,42 @@ func osascript(script string) (string, error) {
 	return runCommand(osascriptPath, "-e", script)
 }
 
-// parseVolume parses "output volume of (get volume settings)".
+// parseVolumeSettings parses "get volume settings", which returns both values
+// in a single osascript call:
+//
+//	output volume:50, input volume:75, alert volume:100, output muted:false
+//
 // Outputs without a software volume (HDMI, some USB/DisplayPort devices)
-// return "missing value".
-func parseVolume(output string) (int, error) {
-	if output == "missing value" {
-		return 0, errors.New("current audio output has no adjustable volume")
+// report "missing value".
+func parseVolumeSettings(output string) (int, bool, error) {
+	fields := map[string]string{}
+	for _, part := range strings.Split(output, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), ":")
+		if ok {
+			fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
 	}
-	i, err := strconv.Atoi(output)
+	vol, muted := fields["output volume"], fields["output muted"]
+	if vol == "missing value" || muted == "missing value" {
+		return 0, false, errors.New("current audio output has no adjustable volume")
+	}
+	i, err := strconv.Atoi(vol)
+	if err != nil || i < 0 || i > 100 {
+		return 0, false, fmt.Errorf("unexpected volume settings %q", output)
+	}
+	b, err := strconv.ParseBool(muted)
 	if err != nil {
-		return 0, fmt.Errorf("unexpected volume value %q", output)
+		return 0, false, fmt.Errorf("unexpected volume settings %q", output)
 	}
-	if i < 0 || i > 100 {
-		return 0, fmt.Errorf("volume out of range: %d", i)
-	}
-	return i, nil
+	return i, b, nil
 }
 
-// parseMute parses "output muted of (get volume settings)".
-func parseMute(output string) (bool, error) {
-	if output == "missing value" {
-		return false, errors.New("current audio output has no mute control")
-	}
-	b, err := strconv.ParseBool(output)
+func getVolumeSettings() (int, bool, error) {
+	out, err := osascript("get volume settings")
 	if err != nil {
-		return false, fmt.Errorf("unexpected mute value %q", output)
+		return 0, false, err
 	}
-	return b, nil
-}
-
-func getCurrentVolume() (int, error) {
-	out, err := osascript("output volume of (get volume settings)")
-	if err != nil {
-		return 0, err
-	}
-	return parseVolume(out)
-}
-
-func getMuteStatus() (bool, error) {
-	out, err := osascript("output muted of (get volume settings)")
-	if err != nil {
-		return false, err
-	}
-	return parseMute(out)
+	return parseVolumeSettings(out)
 }
 
 // from 0 to 100
@@ -107,26 +100,45 @@ func setMute(b bool) error {
 	return err
 }
 
-var batteryPercent = regexp.MustCompile(`(\d+)%`)
+var batteryPercent = regexp.MustCompile(`(\d+)%;\s*([^;]+)`)
 
-// parseBattery extracts the charge percent from `pmset -g batt`.
-// It returns "" on Macs without a battery (Mac mini, iMac, Mac Pro, Studio).
-//
-//	$ /usr/bin/pmset -g batt
-//	Now drawing from 'Battery Power'
-//	 -InternalBattery-0 (id=4653155)        100%; discharging; 20:00 remaining present: true
-func parseBattery(output string) string {
-	res := batteryPercent.FindStringSubmatch(output)
-	if len(res) < 2 {
-		return ""
-	}
-	return res[1]
+type battery struct {
+	Present  bool
+	Percent  int
+	Charging bool // the battery is currently charging
+	OnAC     bool // a power adapter is connected
 }
 
-func getBatteryChargePercent() (string, error) {
+// parseBattery parses `pmset -g batt`. Present is false on Macs without a
+// battery (Mac mini, iMac, Mac Pro, Studio).
+//
+//	$ /usr/bin/pmset -g batt
+//	Now drawing from 'AC Power'
+//	 -InternalBattery-0 (id=4653155)	87%; charging; 0:42 remaining present: true
+//
+// The state is one of: charging, discharging, charged, finishing charge,
+// AC attached (plugged in but not charging, e.g. optimized charging).
+func parseBattery(output string) battery {
+	b := battery{OnAC: strings.Contains(output, "'AC Power'")}
+	res := batteryPercent.FindStringSubmatch(output)
+	if len(res) < 3 {
+		return b
+	}
+	pct, err := strconv.Atoi(res[1])
+	if err != nil {
+		return b
+	}
+	state := strings.TrimSpace(res[2])
+	b.Present = true
+	b.Percent = pct
+	b.Charging = state == "charging" || state == "finishing charge"
+	return b
+}
+
+func getBattery() (battery, error) {
 	out, err := runCommand(pmsetPath, "-g", "batt")
 	if err != nil {
-		return "", err
+		return battery{}, err
 	}
 	return parseBattery(out), nil
 }

@@ -12,6 +12,8 @@
         * Configurable hostname, discovery prefix, volume and battery intervals; -config flag
         * Status published on change instead of on every poll
         * No crash on Macs without a battery
+        * Battery charging and power adapter state (status/charging, status/ac_power)
+        * Volume and mute read with one osascript call; audio calls serialized, slider bursts coalesced
         * Per-user LaunchAgent example (com.mac2mqtt.plist)
 
 1.4.0   2024-03-10

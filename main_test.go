@@ -42,34 +42,46 @@ func TestParseConfigRequired(t *testing.T) {
 	}
 }
 
-func TestParseVolume(t *testing.T) {
-	if v, err := parseVolume("42"); err != nil || v != 42 {
-		t.Fatalf("got %d, %v", v, err)
+func TestParseVolumeSettings(t *testing.T) {
+	v, m, err := parseVolumeSettings("output volume:42, input volume:75, alert volume:100, output muted:true")
+	if err != nil || v != 42 || !m {
+		t.Fatalf("got %d %v %v", v, m, err)
 	}
-	for _, bad := range []string{"missing value", "", "abc", "101", "-1"} {
-		if _, err := parseVolume(bad); err == nil {
+	for _, bad := range []string{
+		"output volume:missing value, input volume:missing value, alert volume:100, output muted:missing value",
+		"",
+		"output volume:abc, output muted:false",
+		"output volume:101, output muted:false",
+		"output volume:50, output muted:maybe",
+	} {
+		if _, _, err := parseVolumeSettings(bad); err == nil {
 			t.Fatalf("expected error for %q", bad)
 		}
 	}
 }
 
-func TestParseMute(t *testing.T) {
-	if m, err := parseMute("true"); err != nil || !m {
-		t.Fatalf("got %v, %v", m, err)
-	}
-	if _, err := parseMute("missing value"); err == nil {
-		t.Fatal("expected error")
-	}
-}
-
 func TestParseBattery(t *testing.T) {
-	out := "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=4653155)\t100%; discharging; 20:00 remaining present: true"
-	if got := parseBattery(out); got != "100" {
-		t.Fatalf("got %q", got)
+	cases := []struct {
+		out  string
+		want battery
+	}{
+		{"Now drawing from 'Battery Power'\n -InternalBattery-0 (id=4653155)\t100%; discharging; 20:00 remaining present: true",
+			battery{Present: true, Percent: 100}},
+		{"Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t26%; charging; 1:02 remaining present: true",
+			battery{Present: true, Percent: 26, Charging: true, OnAC: true}},
+		{"Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; AC attached; not charging present: true",
+			battery{Present: true, Percent: 80, OnAC: true}},
+		{"Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true",
+			battery{Present: true, Percent: 100, OnAC: true}},
+		{"Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t99%; finishing charge; 0:05 remaining present: true",
+			battery{Present: true, Percent: 99, Charging: true, OnAC: true}},
+		// Mac mini / iMac / Mac Pro: no battery, must not panic
+		{"Now drawing from 'AC Power'", battery{OnAC: true}},
 	}
-	// Mac mini / iMac / Mac Pro: no battery, must not panic
-	if got := parseBattery("Now drawing from 'AC Power'"); got != "" {
-		t.Fatalf("got %q", got)
+	for _, c := range cases {
+		if got := parseBattery(c.out); got != c.want {
+			t.Fatalf("parseBattery(%q) = %+v, want %+v", c.out, got, c.want)
+		}
 	}
 }
 
@@ -103,14 +115,14 @@ func TestDiscoveryEntities(t *testing.T) {
 			t.Fatalf("missing %s", want)
 		}
 	}
-	if seen["sensor/battery"] {
-		t.Fatal("battery sensor published on a Mac without battery")
+	if seen["sensor/battery"] || seen["binary_sensor/charging"] {
+		t.Fatal("battery entities published on a Mac without battery")
 	}
 	if got := es[0].topic("homeassistant", "mac2mqtt_mbp"); got != "homeassistant/number/mac2mqtt_mbp/volume/config" {
 		t.Fatalf("topic = %s", got)
 	}
 	withBattery := discoveryEntities("mac2mqtt/mbp", "mac2mqtt_mbp", "mbp", "Mac15,3", true)
-	if len(withBattery) != len(es)+1 {
+	if len(withBattery) != len(es)+3 {
 		t.Fatal("battery sensor missing on a Mac with battery")
 	}
 }

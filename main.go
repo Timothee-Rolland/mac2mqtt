@@ -24,6 +24,9 @@ type app struct {
 	hasBattery bool
 	client     mqtt.Client
 
+	audioMu   sync.Mutex // serializes osascript audio calls
+	volumeReq chan int   // latest pending volume command
+
 	mu        sync.Mutex
 	published map[string]string // last payload sent per status topic
 	lastError map[string]string // last error logged per source, to avoid log spam
@@ -81,31 +84,67 @@ func (a *app) logError(source string, err error) {
 	}
 }
 
-func (a *app) updateVolume(force bool) {
-	v, err := getCurrentVolume()
+// updateAudio reads volume and mute with a single osascript call and
+// publishes them. Audio access is serialized by audioMu: concurrent osascript
+// calls (poll + slider commands) pile up and time out.
+func (a *app) updateAudio(force bool) {
+	a.audioMu.Lock()
+	defer a.audioMu.Unlock()
+	a.updateAudioLocked(force)
+}
+
+func (a *app) updateAudioLocked(force bool) {
+	v, m, err := getVolumeSettings()
 	a.logError("volume", err)
 	if err == nil {
 		a.publish(a.topicPrefix()+"/status/volume", strconv.Itoa(v), false, force)
+		a.publish(a.topicPrefix()+"/status/mute", strconv.FormatBool(m), false, force)
 	}
 }
 
-func (a *app) updateMute(force bool) {
-	m, err := getMuteStatus()
-	a.logError("mute", err)
-	if err == nil {
-		a.publish(a.topicPrefix()+"/status/mute", strconv.FormatBool(m), false, force)
+// pollAudio skips the periodic read while a command is being applied.
+func (a *app) pollAudio() {
+	if !a.audioMu.TryLock() {
+		return
 	}
+	defer a.audioMu.Unlock()
+	a.updateAudioLocked(false)
+}
+
+// volumeWorker applies volume commands one at a time. Only the latest
+// requested value is kept, so dragging a slider doesn't queue dozens of
+// osascript calls.
+func (a *app) volumeWorker() {
+	for v := range a.volumeReq {
+		a.audioMu.Lock()
+		if err := setVolume(v); err != nil {
+			log.Printf("Set volume failed: %v", err)
+		}
+		a.updateAudioLocked(true)
+		a.audioMu.Unlock()
+	}
+}
+
+func (a *app) requestVolume(v int) {
+	select {
+	case <-a.volumeReq: // drop a pending, not yet applied value
+	default:
+	}
+	a.volumeReq <- v
 }
 
 func (a *app) updateBattery(force bool) {
 	if !a.hasBattery {
 		return
 	}
-	pct, err := getBatteryChargePercent()
+	b, err := getBattery()
 	a.logError("battery", err)
-	if err == nil && pct != "" {
-		a.publish(a.topicPrefix()+"/status/battery", pct, false, force)
+	if err != nil || !b.Present {
+		return
 	}
+	a.publish(a.topicPrefix()+"/status/battery", strconv.Itoa(b.Percent), false, force)
+	a.publish(a.topicPrefix()+"/status/charging", strconv.FormatBool(b.Charging), false, force)
+	a.publish(a.topicPrefix()+"/status/ac_power", strconv.FormatBool(b.OnAC), false, force)
 }
 
 // announce marks the Mac online, (re)sends discovery configs and the full
@@ -120,8 +159,7 @@ func (a *app) announce() {
 		}
 	}
 
-	a.updateVolume(true)
-	a.updateMute(true)
+	a.updateAudio(true)
 	a.updateBattery(true)
 }
 
@@ -171,11 +209,7 @@ func (a *app) onCommand(_ mqtt.Client, msg mqtt.Message) {
 			log.Printf("Incorrect volume value: %q", payload)
 			return
 		}
-		if err := setVolume(i); err != nil {
-			log.Printf("Set volume failed: %v", err)
-		}
-		a.updateVolume(true)
-		a.updateMute(true)
+		a.requestVolume(i)
 
 	case prefix + "mute":
 		b, err := strconv.ParseBool(payload)
@@ -183,11 +217,12 @@ func (a *app) onCommand(_ mqtt.Client, msg mqtt.Message) {
 			log.Printf("Incorrect mute value: %q", payload)
 			return
 		}
+		a.audioMu.Lock()
 		if err := setMute(b); err != nil {
 			log.Printf("Set mute failed: %v", err)
 		}
-		a.updateVolume(true)
-		a.updateMute(true)
+		a.updateAudioLocked(true)
+		a.audioMu.Unlock()
 
 	case prefix + "sleep":
 		if payload == "sleep" {
@@ -267,17 +302,19 @@ func main() {
 		log.Fatal("could not determine a hostname, set `hostname` in mac2mqtt.yaml")
 	}
 
-	pct, batteryErr := getBatteryChargePercent()
+	bat, batteryErr := getBattery()
 
 	a := &app{
 		cfg:        cfg,
 		hostname:   hostname,
 		nodeID:     "mac2mqtt_" + hostname,
 		model:      getModel(),
-		hasBattery: batteryErr == nil && pct != "",
+		hasBattery: batteryErr == nil && bat.Present,
+		volumeReq:  make(chan int, 1),
 		published:  map[string]string{},
 		lastError:  map[string]string{},
 	}
+	go a.volumeWorker()
 	a.client = a.newClient()
 	// With ConnectRetry the token only completes once connected: don't block on it.
 	a.client.Connect()
@@ -291,8 +328,7 @@ func main() {
 			select {
 			case <-volumeTicker.C:
 				if a.client.IsConnectionOpen() {
-					a.updateVolume(false)
-					a.updateMute(false)
+					a.pollAudio()
 				}
 			case <-batteryTicker.C:
 				if a.client.IsConnectionOpen() {

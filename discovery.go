@@ -79,6 +79,20 @@ func discoveryEntities(topicPrefix, nodeID, hostname, model string, hasBattery b
 		battery["unit_of_measurement"] = "%"
 		battery["entity_category"] = "diagnostic"
 		entities = append(entities, discoveryEntity{"sensor", "battery", battery})
+
+		charging := base("charging", "Charging")
+		charging["state_topic"] = topicPrefix + "/status/charging"
+		charging["device_class"] = "battery_charging"
+		charging["payload_on"] = "true"
+		charging["payload_off"] = "false"
+		entities = append(entities, discoveryEntity{"binary_sensor", "charging", charging})
+
+		ac := base("ac_power", "Power adapter")
+		ac["state_topic"] = topicPrefix + "/status/ac_power"
+		ac["device_class"] = "plug"
+		ac["payload_on"] = "true"
+		ac["payload_off"] = "false"
+		entities = append(entities, discoveryEntity{"binary_sensor", "ac_power", ac})
 	}
 
 	return entities
