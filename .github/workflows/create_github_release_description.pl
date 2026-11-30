@@ -61,7 +61,7 @@ sub main {
 $changelog_for_this_version
 ```
 
-Full diff: https://github.com/bessarabov/mac2mqtt/compare/$previous_tag...$current_tag
+Full diff: https://github.com/Timothee-Rolland/mac2mqtt/compare/$previous_tag...$current_tag
 ";
 
     write_file('release_description.txt', $release_description);

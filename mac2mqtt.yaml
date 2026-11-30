@@ -3,6 +3,24 @@
 
 mqtt_ip: 192.168.1.123
 mqtt_port: 1883
+# Leave empty if your broker allows anonymous clients
 mqtt_user:
 mqtt_password:
 
+# Optional settings (defaults shown)
+
+# Connect with TLS (ssl://) instead of plain TCP
+# mqtt_ssl: false
+# Accept a self-signed broker certificate
+# mqtt_ssl_insecure: false
+
+# Computer name used in topics: mac2mqtt/HOSTNAME/... (default: system hostname)
+# hostname:
+
+# Home Assistant MQTT discovery
+# discovery: true
+# discovery_prefix: homeassistant
+
+# How often volume/mute and battery are read, in seconds
+# volume_interval: 2
+# battery_interval: 60

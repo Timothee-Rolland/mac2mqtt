@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Per-user LaunchAgent: runs mac2mqtt in your login session, so volume and
+  mute commands act on your audio. Replace USERNAME, copy to
+  ~/Library/LaunchAgents/com.mac2mqtt.plist, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mac2mqtt.plist
+-->
+<plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>com.mac2mqtt</string>
+        <key>Program</key>
+        <string>/Users/USERNAME/mac2mqtt/mac2mqtt</string>
+        <key>WorkingDirectory</key>
+        <string>/Users/USERNAME/mac2mqtt/</string>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>KeepAlive</key>
+        <true/>
+        <key>ProcessType</key>
+        <string>Background</string>
+        <key>StandardOutPath</key>
+        <string>/Users/USERNAME/mac2mqtt/mac2mqtt.log</string>
+        <key>StandardErrorPath</key>
+        <string>/Users/USERNAME/mac2mqtt/mac2mqtt.log</string>
+    </dict>
+</plist>
