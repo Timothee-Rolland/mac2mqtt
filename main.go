@@ -1,325 +1,314 @@
 package main
 
 import (
-	"fmt"
-	"gopkg.in/yaml.v2"
-	"io/ioutil"
+	"crypto/tls"
+	"flag"
 	"log"
 	"os"
-	"os/exec"
-	"regexp"
+	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-var hostname string
+const version = "2.0.0"
 
-type config struct {
-	Ip       string `yaml:"mqtt_ip"`
-	Port     string `yaml:"mqtt_port"`
-	User     string `yaml:"mqtt_user"`
-	Password string `yaml:"mqtt_password"`
+type app struct {
+	cfg        *config
+	hostname   string
+	nodeID     string
+	model      string
+	hasBattery bool
+	client     mqtt.Client
+
+	mu        sync.Mutex
+	published map[string]string // last payload sent per status topic
+	lastError map[string]string // last error logged per source, to avoid log spam
 }
 
-func (c *config) getConfig() *config {
+func (a *app) topicPrefix() string {
+	return "mac2mqtt/" + a.hostname
+}
 
-	configContent, err := ioutil.ReadFile("mac2mqtt.yaml")
+// publish sends a payload; unless force is set it is skipped when unchanged.
+func (a *app) publish(topic, payload string, retained, force bool) {
+	a.mu.Lock()
+	if !force && a.published[topic] == payload {
+		a.mu.Unlock()
+		return
+	}
+	a.published[topic] = payload
+	a.mu.Unlock()
+
+	token := a.client.Publish(topic, 0, retained, payload)
+	if !token.WaitTimeout(10 * time.Second) {
+		log.Printf("Publish to %s timed out", topic)
+		a.forget(topic)
+		return
+	}
+	if err := token.Error(); err != nil {
+		log.Printf("Publish to %s failed: %v", topic, err)
+		a.forget(topic)
+	}
+}
+
+func (a *app) forget(topic string) {
+	a.mu.Lock()
+	delete(a.published, topic)
+	a.mu.Unlock()
+}
+
+// logError logs an error once until it changes or clears, so a Mac whose
+// audio output has no volume doesn't print the same line every 2 seconds.
+func (a *app) logError(source string, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	msg := ""
 	if err != nil {
-		log.Fatal(err)
+		msg = err.Error()
 	}
-
-	err = yaml.Unmarshal(configContent, c)
+	if a.lastError[source] == msg {
+		return
+	}
+	a.lastError[source] = msg
 	if err != nil {
-		log.Fatal(err)
-	}
-
-	if c.Ip == "" {
-		log.Fatal("Must specify mqtt_ip in mac2mqtt.yaml")
-	}
-
-	if c.Port == "" {
-		log.Fatal("Must specify mqtt_port in mac2mqtt.yaml")
-	}
-
-	if c.User == "" {
-		log.Fatal("Must specify mqtt_user in mac2mqtt.yaml")
-	}
-
-	if c.Password == "" {
-		log.Fatal("Must specify mqtt_password in mac2mqtt.yaml")
-	}
-
-	return c
-}
-
-func getHostname() string {
-
-	hostname, err := os.Hostname()
-
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// "name.local" => "name"
-	firstPart := strings.Split(hostname, ".")[0]
-
-	// remove all symbols, but [a-zA-Z0-9_-]
-	reg, err := regexp.Compile("[^a-zA-Z0-9_-]+")
-	if err != nil {
-		log.Fatal(err)
-	}
-	firstPart = reg.ReplaceAllString(firstPart, "")
-
-	return firstPart
-}
-
-func getCommandOutput(name string, arg ...string) string {
-	cmd := exec.Command(name, arg...)
-
-	stdout, err := cmd.Output()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	stdoutStr := string(stdout)
-	stdoutStr = strings.TrimSuffix(stdoutStr, "\n")
-
-	return stdoutStr
-}
-
-func getMuteStatus() bool {
-	output := getCommandOutput("/usr/bin/osascript", "-e", "output muted of (get volume settings)")
-
-	b, err := strconv.ParseBool(output)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	return b
-}
-
-func getCurrentVolume() int {
-	output := getCommandOutput("/usr/bin/osascript", "-e", "output volume of (get volume settings)")
-
-	i, err := strconv.Atoi(output)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	return i
-}
-
-func runCommand(name string, arg ...string) {
-	cmd := exec.Command(name, arg...)
-
-	_, err := cmd.Output()
-	if err != nil {
-		log.Fatal(err)
-	}
-}
-
-// from 0 to 100
-func setVolume(i int) {
-	runCommand("/usr/bin/osascript", "-e", "set volume output volume "+strconv.Itoa(i))
-}
-
-// true - turn mute on
-// false - turn mute off
-func setMute(b bool) {
-	runCommand("/usr/bin/osascript", "-e", "set volume output muted "+strconv.FormatBool(b))
-}
-
-func commandSleep() {
-	runCommand("pmset", "sleepnow")
-}
-
-func commandDisplaySleep() {
-	runCommand("pmset", "displaysleepnow")
-}
-
-func commandShutdown() {
-
-	if os.Getuid() == 0 {
-		// if the program is run by root user we are doing the most powerfull shutdown - that always shuts down the computer
-		runCommand("shutdown", "-h", "now")
+		log.Printf("%s: %v", source, err)
 	} else {
-		// if the program is run by ordinary user we are trying to shutdown, but it may fail if the other user is logged in
-		runCommand("/usr/bin/osascript", "-e", "tell app \"System Events\" to shut down")
+		log.Printf("%s: OK again", source)
+	}
+}
+
+func (a *app) updateVolume(force bool) {
+	v, err := getCurrentVolume()
+	a.logError("volume", err)
+	if err == nil {
+		a.publish(a.topicPrefix()+"/status/volume", strconv.Itoa(v), false, force)
+	}
+}
+
+func (a *app) updateMute(force bool) {
+	m, err := getMuteStatus()
+	a.logError("mute", err)
+	if err == nil {
+		a.publish(a.topicPrefix()+"/status/mute", strconv.FormatBool(m), false, force)
+	}
+}
+
+func (a *app) updateBattery(force bool) {
+	if !a.hasBattery {
+		return
+	}
+	pct, err := getBatteryChargePercent()
+	a.logError("battery", err)
+	if err == nil && pct != "" {
+		a.publish(a.topicPrefix()+"/status/battery", pct, false, force)
+	}
+}
+
+// announce marks the Mac online, (re)sends discovery configs and the full
+// current state. Called on every (re)connect and when Home Assistant restarts.
+func (a *app) announce() {
+	a.publish(a.topicPrefix()+"/status/alive", "true", true, true)
+	log.Println("Sending 'true' to topic: " + a.topicPrefix() + "/status/alive")
+
+	if *a.cfg.Discovery {
+		for _, e := range discoveryEntities(a.topicPrefix(), a.nodeID, a.hostname, a.model, a.hasBattery) {
+			a.publish(e.topic(a.cfg.DiscoveryPrefix, a.nodeID), string(e.json()), true, true)
+		}
 	}
 
+	a.updateVolume(true)
+	a.updateMute(true)
+	a.updateBattery(true)
 }
 
-var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
-	log.Printf("Received message: %s from topic: %s\n", msg.Payload(), msg.Topic())
+func (a *app) subscribe(topic string, handler mqtt.MessageHandler) {
+	token := a.client.Subscribe(topic, 0, handler)
+	if !token.WaitTimeout(10 * time.Second) {
+		log.Printf("Subscribe to %s timed out", topic)
+		return
+	}
+	if err := token.Error(); err != nil {
+		log.Printf("Subscribe to %s failed: %v", topic, err)
+		return
+	}
+	log.Printf("Subscribed to topic: %s", topic)
 }
 
-var connectHandler mqtt.OnConnectHandler = func(client mqtt.Client) {
+func (a *app) onConnect(_ mqtt.Client) {
 	log.Println("Connected to MQTT")
-
-	token := client.Publish(getTopicPrefix()+"/status/alive", 0, true, "true")
-	token.Wait()
-
-	log.Println("Sending 'true' to topic: " + getTopicPrefix() + "/status/alive")
-
-	listen(client, getTopicPrefix()+"/command/#")
+	// Run outside the paho callback: announce publishes and waits on tokens.
+	go func() {
+		a.subscribe(a.topicPrefix()+"/command/#", a.onCommand)
+		if *a.cfg.Discovery {
+			a.subscribe(a.cfg.DiscoveryPrefix+"/status", a.onHAStatus)
+		}
+		a.announce()
+	}()
 }
 
-var connectLostHandler mqtt.ConnectionLostHandler = func(client mqtt.Client, err error) {
-	log.Printf("Disconnected from MQTT: %v", err)
+// onHAStatus re-announces when Home Assistant (re)starts and sends its
+// birth message, so entities don't stay unavailable or stale.
+func (a *app) onHAStatus(_ mqtt.Client, msg mqtt.Message) {
+	if string(msg.Payload()) == "online" {
+		log.Println("Home Assistant came online, re-announcing")
+		go a.announce()
+	}
 }
 
-func getMQTTClient(ip, port, user, password string) mqtt.Client {
+func (a *app) onCommand(_ mqtt.Client, msg mqtt.Message) {
+	payload := string(msg.Payload())
+	prefix := a.topicPrefix() + "/command/"
 
+	switch msg.Topic() {
+
+	case prefix + "volume":
+		i, err := strconv.Atoi(payload)
+		if err != nil || i < 0 || i > 100 {
+			log.Printf("Incorrect volume value: %q", payload)
+			return
+		}
+		if err := setVolume(i); err != nil {
+			log.Printf("Set volume failed: %v", err)
+		}
+		a.updateVolume(true)
+		a.updateMute(true)
+
+	case prefix + "mute":
+		b, err := strconv.ParseBool(payload)
+		if err != nil {
+			log.Printf("Incorrect mute value: %q", payload)
+			return
+		}
+		if err := setMute(b); err != nil {
+			log.Printf("Set mute failed: %v", err)
+		}
+		a.updateVolume(true)
+		a.updateMute(true)
+
+	case prefix + "sleep":
+		if payload == "sleep" {
+			logIfError("Sleep", commandSleep())
+		}
+
+	case prefix + "displaysleep":
+		if payload == "displaysleep" {
+			logIfError("Display sleep", commandDisplaySleep())
+		}
+
+	case prefix + "shutdown":
+		if payload == "shutdown" {
+			logIfError("Shutdown", commandShutdown())
+		}
+	}
+}
+
+func logIfError(what string, err error) {
+	if err != nil {
+		log.Printf("%s failed: %v", what, err)
+	}
+}
+
+func (a *app) newClient() mqtt.Client {
 	opts := mqtt.NewClientOptions()
-	opts.AddBroker(fmt.Sprintf("tcp://%s:%s", ip, port))
-	opts.SetUsername(user)
-	opts.SetPassword(password)
-	opts.OnConnect = connectHandler
-	opts.OnConnectionLost = connectLostHandler
-
-	opts.SetWill(getTopicPrefix()+"/status/alive", "false", 0, true)
-
-	client := mqtt.NewClient(opts)
-	if token := client.Connect(); token.Wait() && token.Error() != nil {
-		panic(token.Error())
+	opts.AddBroker(a.cfg.brokerURL())
+	opts.SetClientID("mac2mqtt-" + a.hostname)
+	if a.cfg.User != "" {
+		opts.SetUsername(a.cfg.User)
 	}
-
-	return client
-}
-
-func getTopicPrefix() string {
-	return "mac2mqtt/" + hostname
-}
-
-func listen(client mqtt.Client, topic string) {
-
-	token := client.Subscribe(topic, 0, func(client mqtt.Client, msg mqtt.Message) {
-
-		if msg.Topic() == getTopicPrefix()+"/command/volume" {
-
-			i, err := strconv.Atoi(string(msg.Payload()))
-			if err == nil && i >= 0 && i <= 100 {
-
-				setVolume(i)
-
-				updateVolume(client)
-				updateMute(client)
-
-			} else {
-				log.Println("Incorrect value")
-			}
-
-		}
-
-		if msg.Topic() == getTopicPrefix()+"/command/mute" {
-
-			b, err := strconv.ParseBool(string(msg.Payload()))
-			if err == nil {
-				setMute(b)
-
-				updateVolume(client)
-				updateMute(client)
-
-			} else {
-				log.Println("Incorrect value")
-			}
-
-		}
-
-		if msg.Topic() == getTopicPrefix()+"/command/sleep" {
-
-			if string(msg.Payload()) == "sleep" {
-				commandSleep()
-			}
-
-		}
-
-		if msg.Topic() == getTopicPrefix()+"/command/displaysleep" {
-
-			if string(msg.Payload()) == "displaysleep" {
-				commandDisplaySleep()
-			}
-
-		}
-
-		if msg.Topic() == getTopicPrefix()+"/command/shutdown" {
-
-			if string(msg.Payload()) == "shutdown" {
-				commandShutdown()
-			}
-
-		}
-
-	})
-
-	token.Wait()
-	if token.Error() != nil {
-		log.Printf("Token error: %s\n", token.Error())
+	if a.cfg.Password != "" {
+		opts.SetPassword(a.cfg.Password)
 	}
-}
-
-func updateVolume(client mqtt.Client) {
-	token := client.Publish(getTopicPrefix()+"/status/volume", 0, false, strconv.Itoa(getCurrentVolume()))
-	token.Wait()
-}
-
-func updateMute(client mqtt.Client) {
-	token := client.Publish(getTopicPrefix()+"/status/mute", 0, false, strconv.FormatBool(getMuteStatus()))
-	token.Wait()
-}
-
-func getBatteryChargePercent() string {
-
-	output := getCommandOutput("/usr/bin/pmset", "-g", "batt")
-
-	// $ /usr/bin/pmset -g batt
-	// Now drawing from 'Battery Power'
-	//  -InternalBattery-0 (id=4653155)        100%; discharging; 20:00 remaining present: true
-
-	r := regexp.MustCompile(`(\d+)%`)
-	percent := r.FindStringSubmatch(output)[1]
-
-	return percent
-}
-
-func updateBattery(client mqtt.Client) {
-	token := client.Publish(getTopicPrefix()+"/status/battery", 0, false, getBatteryChargePercent())
-	token.Wait()
+	if a.cfg.SSL {
+		opts.SetTLSConfig(&tls.Config{InsecureSkipVerify: a.cfg.SSLInsecure}) //nolint:gosec // opt-in for self-signed brokers
+	}
+	opts.SetKeepAlive(30 * time.Second)
+	opts.SetConnectTimeout(10 * time.Second)
+	// Keep trying instead of exiting when the broker isn't reachable yet
+	// (boot, wake from sleep, network change, away from home).
+	opts.SetConnectRetry(true)
+	opts.SetConnectRetryInterval(10 * time.Second)
+	opts.SetAutoReconnect(true)
+	opts.SetMaxReconnectInterval(time.Minute)
+	// Handle each message in its own goroutine so a slow command can't block the client.
+	opts.SetOrderMatters(false)
+	opts.OnConnect = a.onConnect
+	opts.OnConnectionLost = func(_ mqtt.Client, err error) {
+		log.Printf("Disconnected from MQTT: %v (reconnecting)", err)
+	}
+	opts.SetWill(a.topicPrefix()+"/status/alive", "false", 0, true)
+	return mqtt.NewClient(opts)
 }
 
 func main() {
+	configPath := flag.String("config", "mac2mqtt.yaml", "path to the configuration file")
+	flag.Parse()
 
-	log.Println("Started")
+	log.Printf("Started mac2mqtt %s", version)
 
-	var c config
-	c.getConfig()
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	var wg sync.WaitGroup
+	hostname := cfg.Hostname
+	if hostname == "" {
+		h, err := os.Hostname()
+		if err != nil {
+			log.Fatal(err)
+		}
+		hostname = h
+	}
+	hostname = sanitizeHostname(hostname)
+	if hostname == "" {
+		log.Fatal("could not determine a hostname, set `hostname` in mac2mqtt.yaml")
+	}
 
-	hostname = getHostname()
-	mqttClient := getMQTTClient(c.Ip, c.Port, c.User, c.Password)
+	pct, batteryErr := getBatteryChargePercent()
 
-	volumeTicker := time.NewTicker(2 * time.Second)
-	batteryTicker := time.NewTicker(60 * time.Second)
+	a := &app{
+		cfg:        cfg,
+		hostname:   hostname,
+		nodeID:     "mac2mqtt_" + hostname,
+		model:      getModel(),
+		hasBattery: batteryErr == nil && pct != "",
+		published:  map[string]string{},
+		lastError:  map[string]string{},
+	}
+	a.client = a.newClient()
+	// With ConnectRetry the token only completes once connected: don't block on it.
+	a.client.Connect()
 
-	wg.Add(1)
 	go func() {
+		volumeTicker := time.NewTicker(cfg.volumeEvery())
+		batteryTicker := time.NewTicker(cfg.batteryEvery())
+		defer volumeTicker.Stop()
+		defer batteryTicker.Stop()
 		for {
 			select {
-			case _ = <-volumeTicker.C:
-				updateVolume(mqttClient)
-				updateMute(mqttClient)
-
-			case _ = <-batteryTicker.C:
-				updateBattery(mqttClient)
+			case <-volumeTicker.C:
+				if a.client.IsConnectionOpen() {
+					a.updateVolume(false)
+					a.updateMute(false)
+				}
+			case <-batteryTicker.C:
+				if a.client.IsConnectionOpen() {
+					a.updateBattery(false)
+				}
 			}
 		}
 	}()
 
-	wg.Wait()
-
+	// On launchctl stop/unload: mark offline right away instead of waiting for the will.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+	<-sigs
+	log.Println("Stopping")
+	if a.client.IsConnectionOpen() {
+		a.client.Publish(a.topicPrefix()+"/status/alive", 0, true, "false").WaitTimeout(2 * time.Second)
+	}
+	a.client.Disconnect(500)
 }

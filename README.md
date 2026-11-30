@@ -2,6 +2,17 @@
 
 `mac2mqtt` is a program that allows viewing and controlling some aspects of computers running macOS via MQTT.
 
+This fork keeps the original topics and commands, and adds:
+
+ * no crash when the broker is unreachable (boot, wake, away from home): it keeps retrying
+ * no crash when a command fails or the audio output has no volume (HDMI…): the error is logged once
+ * a 10 second timeout on every system command
+ * Home Assistant MQTT discovery (volume slider, mute switch, battery, sleep/display sleep/shutdown buttons)
+ * full state re-sent on every reconnect and when Home Assistant restarts
+ * optional TLS (`mqtt_ssl`), optional user/password, configurable hostname and intervals
+ * no crash on Macs without a battery
+ * runs as a per-user LaunchAgent
+
 It publishes to MQTT:
 
  * current volume
@@ -81,35 +92,45 @@ Then run `./mac2mqtt` in the terminal. You should see see somthing like this:
 
 ## Running in the background
 
-You need `mac2mqtt.yaml` and `mac2mqtt` to be placed in the directory `/Users/USERNAME/mac2mqtt/`,
-then you need to create file `/Library/LaunchDaemons/com.bessarabov.mac2mqtt.plist`:
+Run it as a per-user LaunchAgent, so volume and mute act on your login session's audio.
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-    <dict>
-        <key>Label</key>
-        <string>com.bessarabov.mac2mqtt</string>
-        <key>Program</key>
-        <string>/Users/USERNAME/mac2mqtt/mac2mqtt</string>
-        <key>WorkingDirectory</key>
-        <string>/Users/USERNAME/mac2mqtt/</string>
-        <key>RunAtLoad</key>
-        <true/>
-        <key>KeepAlive</key>
-        <true/>
-    </dict>
-</plist>
-```
+Place `mac2mqtt` and `mac2mqtt.yaml` in `/Users/USERNAME/mac2mqtt/`, copy `com.mac2mqtt.plist`
+from this repository to `~/Library/LaunchAgents/com.mac2mqtt.plist`, replace `USERNAME` in it, and run:
 
-And run:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mac2mqtt.plist
 
-    launchctl load /Library/LaunchDaemons/com.bessarabov.mac2mqtt.plist
+To stop it:
 
-(To stop you need to run `launchctl unload /Library/LaunchDaemons/com.bessarabov.mac2mqtt.plist`)
+    launchctl bootout gui/$(id -u)/com.mac2mqtt
 
-## Home Assistant sample config
+Logs go to `/Users/USERNAME/mac2mqtt/mac2mqtt.log`.
+
+You can also pass another configuration file with `./mac2mqtt -config /path/to/mac2mqtt.yaml`.
+
+## Configuration
+
+Only `mqtt_ip` and `mqtt_port` are required. See `mac2mqtt.yaml` for all options:
+
+| Key | Default | |
+|---|---|---|
+| `mqtt_user`, `mqtt_password` | empty | Leave empty for anonymous brokers |
+| `mqtt_ssl` | `false` | Connect with `ssl://` instead of `tcp://` |
+| `mqtt_ssl_insecure` | `false` | Accept a self-signed broker certificate |
+| `hostname` | system hostname | Name used in topics `mac2mqtt/HOSTNAME/...` |
+| `discovery` | `true` | Publish Home Assistant MQTT discovery configs |
+| `discovery_prefix` | `homeassistant` | Home Assistant discovery prefix |
+| `volume_interval` | `2` | Seconds between volume/mute reads |
+| `battery_interval` | `60` | Seconds between battery reads |
+
+## Home Assistant
+
+With `discovery: true` (the default) the Mac appears automatically as a device in Home Assistant
+(Settings → Devices → MQTT) with a volume slider, a mute switch, a battery sensor (if the Mac has a battery)
+and Sleep / Display sleep / Shut down buttons. Entities become unavailable when `mac2mqtt` is disconnected.
+
+The manual configuration below still works if you prefer to turn discovery off.
+
+### Manual Home Assistant config (without discovery)
 
 ![](https://user-images.githubusercontent.com/47263/114361105-753c4200-9b7e-11eb-833c-c26a2b7d0e00.png)
 
@@ -238,7 +259,7 @@ If `mac2mqtt` is disconnected from MQTT there is `false`. This is the standard M
 
 The value is the numbers from 0 (inclusive) to 100 (inclusive). The current volume of computer.
 
-The value of this topic is updated every 2 seconds.
+The volume is read every 2 seconds (`volume_interval`) and published when it changes, plus on every (re)connect.
 
 #### PREFIX + `/status/mute`
 
@@ -249,7 +270,7 @@ There can be `true` of `false` in this topic. `true` means that the computer vol
 
 The value is the nuber up to 100. The charge percent of the battery.
 
-The value of this topic is updated every 60 seconds.
+The battery is read every 60 seconds (`battery_interval`) and published when it changes. Not published on Macs without a battery.
 
 ### Control MQTT topics
 
